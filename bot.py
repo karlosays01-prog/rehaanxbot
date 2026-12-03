@@ -23,8 +23,8 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 # CONFIG
 # ═══════════════════════════════════════════════════════════════
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9018930501:AAGpd6GUpJ23Lkb0_iHI7Of1PVcJv2pCb1M")
-ADMIN_IDS = [8195904069]
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9264495999:AAFlhm_zt4Q8nAZsJBpBiTuvJSQfsP5QX98")
+ADMIN_IDS = [8195904069, 7068667925]
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "rehaan2026").strip()
 ADMIN_SESSION_TTL = int(os.getenv("ADMIN_SESSION_TTL", "1800"))  # 30 minutes
 ADMIN_MAX_ATTEMPTS = 5
@@ -35,15 +35,19 @@ GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "asyedaltaf135@gmail.com").strip()
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "dqcd macx igzf bjic").replace(" ", "").strip()
 FAMPAY_UPI_ID = os.getenv("FAMPAY_UPI_ID", "7219609598@fam").strip()
 FAMPAY_API_KEY = os.getenv("FAMPAY_API_KEY", "fam_399d454fc242f112b8df35fe59c52aca8610720f").strip()
+FIREBASE_PANEL_URL = os.getenv("FIREBASE_PANEL_URL", "https://speedproofs-default-rtdb.asia-southeast1.firebasedatabase.app").rstrip("/")
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 STORE_NAME = os.getenv("STORE_NAME", "𝑹𝑬𝑯𝑨𝑵 𝑿 𝑺𝑻𝑶𝑹𝑬").strip()
 MIN_DEPOSIT = 1
 MAX_DEPOSIT = 100000
+REFERRAL_BONUS = int(os.getenv("REFERRAL_BONUS", "2"))  # ₹2 per valid referral
 CATEGORY = "ROOT P@NEL"
-WORKER_INTERVAL = 15
-MANUAL_CHECK_COOLDOWN = 10  # seconds between manual status checks per user
+WORKER_INTERVAL = 5
+MANUAL_CHECK_COOLDOWN = 5  # seconds between manual status checks per user
 
 SUPPORT_USERNAME = "Rehaan_FF_9900"
 SUPPORT_HOURS = "24/7 Available"
+APK_CHANNEL_URL = os.getenv("APK_CHANNEL_URL", "https://t.me/updatechannelRM99").strip()
 
 GLOW_DIV = "✨ ▬▬▬▬▬▬▬▬▬▬▬▬▬▬ ✨"
 NEON_BOX = "🟢 ⋆｡°✩ "
@@ -83,7 +87,7 @@ class Config:
     max_amount: int = MAX_DEPOSIT
     @property
     def configured(self) -> bool:
-        return bool(self.gmail_address and self.gmail_app_password and self.upi_id)
+        return bool(self.fampay_api_key or (self.gmail_address and self.gmail_app_password and self.upi_id))
 
 @dataclass
 class Hooks:
@@ -182,6 +186,9 @@ def db():
         con.close()
 
 def init_db():
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     with db() as con:
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=NORMAL;")
@@ -210,9 +217,112 @@ def init_db():
             amount INTEGER NOT NULL,
             credited_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS referrals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            referrer_id INTEGER NOT NULL,
+            referred_id INTEGER NOT NULL UNIQUE,
+            bonus INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS force_channels(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            invite_link TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS product_plans(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            days INTEGER NOT NULL,
+            price INTEGER NOT NULL,
+            UNIQUE(product_id, days)
+        );
         """)
+        user_cols = {r[1] for r in con.execute("PRAGMA table_info(users)")}
+        for col, ddl in {
+            "first_name": "TEXT",
+            "username": "TEXT",
+            "referred_by": "INTEGER",
+            "pending_referrer": "INTEGER",
+            "fsub_passed": "INTEGER DEFAULT 0",
+        }.items():
+            if col not in user_cols:
+                con.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+        prod_cols = {r[1] for r in con.execute("PRAGMA table_info(products)")}
+        for col, ddl in {
+            "auto_key": "INTEGER NOT NULL DEFAULT 0",
+            "duration_days": "INTEGER NOT NULL DEFAULT 7",
+            "access_mode": "TEXT NOT NULL DEFAULT '1'",
+        }.items():
+            if col not in prod_cols:
+                con.execute(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
         for aid in ADMIN_IDS:
             con.execute("INSERT OR IGNORE INTO admins VALUES(?)", (aid,))
+
+def _credit_referral_tx(con, referrer_id: int, referred_id: int) -> int | None:
+    """Credit REFERRAL_BONUS inside an open BEGIN IMMEDIATE transaction."""
+    if not referrer_id or referrer_id == referred_id:
+        return None
+    ref_row = con.execute("SELECT user_id FROM users WHERE user_id=?", (referrer_id,)).fetchone()
+    if not ref_row:
+        return None
+    try:
+        con.execute(
+            "INSERT INTO referrals(referrer_id, referred_id, bonus, created_at) VALUES(?,?,?,?)",
+            (referrer_id, referred_id, REFERRAL_BONUS, epoch_now()),
+        )
+        con.execute(
+            "UPDATE users SET referred_by=?, pending_referrer=NULL WHERE user_id=?",
+            (referrer_id, referred_id),
+        )
+        con.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (REFERRAL_BONUS, referrer_id))
+        return referrer_id
+    except sqlite3.IntegrityError:
+        con.execute("UPDATE users SET pending_referrer=NULL WHERE user_id=?", (referred_id,))
+        return None
+
+def register_user_and_referral(tg_user, referrer_id: int | None = None, defer_if_fsub: bool = True):
+    """Ensure user exists, sync display info, and handle referral (deferred if force-join is active).
+
+    Returns (is_new_user, credited_referrer_id_or_None).
+    """
+    uid = tg_user.id
+    first_name = (tg_user.first_name or "User").strip()[:64]
+    username = (tg_user.username or "").strip()[:64] or None
+    credited_referrer = None
+
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        existing = con.execute("SELECT user_id, referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
+        is_new = existing is None
+        if is_new:
+            con.execute(
+                "INSERT INTO users(user_id, balance, first_name, username) VALUES(?, 0, ?, ?)",
+                (uid, first_name, username),
+            )
+            if referrer_id and referrer_id != uid:
+                has_fsub = con.execute("SELECT 1 FROM force_channels LIMIT 1").fetchone() is not None
+                if defer_if_fsub and has_fsub:
+                    ref_row = con.execute("SELECT user_id FROM users WHERE user_id=?", (referrer_id,)).fetchone()
+                    if ref_row:
+                        con.execute("UPDATE users SET pending_referrer=? WHERE user_id=?", (referrer_id, uid))
+                else:
+                    credited_referrer = _credit_referral_tx(con, referrer_id, uid)
+        else:
+            con.execute(
+                "UPDATE users SET first_name=?, username=? WHERE user_id=?",
+                (first_name, username, uid),
+            )
+    return is_new, credited_referrer
+
+def award_pending_referral(uid: int) -> int | None:
+    """Credit any pending referral bonus once the user has passed channel verification."""
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT pending_referrer, referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
+        if not row or row["referred_by"] or not row["pending_referrer"]:
+            return None
+        return _credit_referral_tx(con, int(row["pending_referrer"]), uid)
 
 def is_admin(uid):
     with db() as con:
@@ -326,55 +436,71 @@ class GmailClient:
                 except Exception: pass
 
 # ═══════════════════════════════════════════════════════════════
-# FAMPAY GATEWAY (AUTO-DETECT)
+# FAMGATEWAY API CLIENT (https://famgateway.in)
 # ═══════════════════════════════════════════════════════════════
-# ═══════════════════════════════════════════════════════════════
-# FAMPAY API CLIENT (parallel to IMAP)
-# ═══════════════════════════════════════════════════════════════
-FAMPAY_API_BASE = "https://api.famapp.in/v1"
+FAMPAY_API_BASE = os.getenv("FAMPAY_API_BASE", "https://famgateway.in").rstrip("/")
 
-def _fampay_api_get(endpoint: str, params: dict | None = None) -> dict | None:
-    """Call FamPay API and return parsed JSON response, or None on failure."""
-    if not requests or not FAMPAY_API_KEY:
-        return None
-    url = f"{FAMPAY_API_BASE}/{endpoint.lstrip('/')}"
-    headers = {"Authorization": f"Bearer {FAMPAY_API_KEY}", "Content-Type": "application/json"}
+def _fg_headers(api_key: str) -> dict:
+    return {
+        "X-Api-Key": api_key,
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+def fg_create_order(api_key: str, amount: float, customer_name: str = "Customer") -> tuple[bool, dict | None, str]:
+    """Create a dynamic UPI order via FamGateway REST API."""
+    if not requests or not api_key:
+        return False, None, "FamGateway API key or requests library missing."
+    url = f"{FAMPAY_API_BASE}/api/create-order"
+    payload = {
+        "api_key": api_key,
+        "amount": float(amount),
+        "customer_name": (customer_name or "Customer")[:64],
+    }
     try:
-        r = requests.get(url, headers=headers, params=params, timeout=8)
-        if r.status_code == 200:
-            return r.json()
-        log.warning(f"FamPay API error {r.status_code}: {r.text[:200]}")
-        return None
-    except Exception as e:
-        log.warning(f"FamPay API request failed: {e}")
-        return None
-
-def _parse_api_payment(resp: dict) -> dict | None:
-    """Extract payment details from FamPay API response."""
-    if not resp or "data" not in resp:
-        return None
-    data = resp["data"]
-    # Handle both list and single object responses
-    payments = data if isinstance(data, list) else [data]
-    for p in payments:
+        r = requests.post(url, json=payload, headers=_fg_headers(api_key), timeout=15)
         try:
-            utr = str(p.get("utr") or p.get("transactionId") or "").strip().upper()
-            amount_str = str(p.get("amount") or p.get("totalAmount") or "0")
-            # Convert to paise
-            amt_paise = int(Decimal(amount_str.replace(",", "")) * 100) if amount_str else 0
-            timestamp = p.get("createdAt") or p.get("timestamp") or epoch_now()
-            # Try to parse date string if needed
-            if isinstance(timestamp, str):
-                try:
-                    dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                    timestamp = int(dt.timestamp())
-                except Exception:
-                    timestamp = epoch_now()
-            order_ref = str(p.get("orderRef") or p.get("reference") or "").strip()
-            return {"utr": utr, "amount_paise": amt_paise, "epoch": timestamp, "order_ref": order_ref}
+            body = r.json()
         except Exception:
-            continue
-    return None
+            body = {}
+        if r.status_code == 200 and body.get("status") == "success" and isinstance(body.get("data"), dict):
+            return True, body["data"], ""
+        msg = body.get("message") or body.get("error") or f"HTTP {r.status_code}"
+        log.warning(f"FamGateway create-order failed ({r.status_code}): {r.text[:250]}")
+        return False, None, str(msg)
+    except Exception as e:
+        log.warning(f"FamGateway create-order request failed: {e}")
+        return False, None, f"Gateway connection error: {e}"
+
+def fg_verify_order(api_key: str, order_id: str) -> tuple[str, dict]:
+    """Check order status via FamGateway /api/verify-order.php."""
+    if not requests or not api_key:
+        return "error", {"message": "FamGateway API key missing"}
+    url = f"{FAMPAY_API_BASE}/api/verify-order.php"
+    try:
+        r = requests.get(
+            url,
+            params={"order_id": order_id},
+            headers=_fg_headers(api_key),
+            timeout=12,
+        )
+        try:
+            body = r.json()
+        except Exception:
+            body = {}
+        st = str(body.get("status") or "").lower()
+        if r.status_code == 200 and st in ("success", "pending", "expired"):
+            return st, body
+        if r.status_code == 408 or st == "expired":
+            return "expired", body
+        if r.status_code == 404 or st == "not_found":
+            return "not_found", body
+        log.warning(f"FamGateway verify-order error ({r.status_code}): {r.text[:250]}")
+        return "error", body
+    except Exception as e:
+        log.warning(f"FamGateway verify-order request failed: {e}")
+        return "error", {"message": str(e)}
 
 class FamPayGateway:
     def __init__(self, cfg, hooks):
@@ -411,6 +537,10 @@ class FamPayGateway:
                 "utr_submitted_at": "INTEGER",
                 "unique_paise": "INTEGER",
                 "expected_paise": "INTEGER",
+                "gateway": "TEXT",
+                "checkout_url": "TEXT",
+                "qr_url": "TEXT",
+                "upi_id": "TEXT",
             }.items():
                 if col not in have:
                     cur.execute(f"ALTER TABLE pending_payments ADD COLUMN {col} {ddl}")
@@ -438,7 +568,7 @@ class FamPayGateway:
             return None
         return secrets.choice(candidates)
 
-    def create_order(self, user_id, amount):
+    def create_order(self, user_id, amount, customer_name: str = "Customer"):
         if not self.cfg.configured:
             return None, "not_configured", ""
         if not (self.cfg.min_amount <= amount <= self.cfg.max_amount):
@@ -451,6 +581,46 @@ class FamPayGateway:
         if row and row[0] >= 5:
             return None, "too_many_open", ""
 
+        # Primary: FamGateway REST API (https://famgateway.in)
+        if self.cfg.fampay_api_key:
+            ok, data, err_msg = fg_create_order(self.cfg.fampay_api_key, amount, customer_name=customer_name)
+            if not ok or not data:
+                return None, f"api_error:{err_msg}", ""
+            oid = str(data.get("order_id") or "").strip()
+            if not oid:
+                return None, "api_error:Missing order_id from FamGateway", ""
+            payable_str = str(data.get("payable_amount") or data.get("amount") or amount).replace(",", "").strip()
+            try:
+                expected_total_paise = int(Decimal(payable_str) * 100)
+            except Exception:
+                expected_total_paise = int(amount) * 100
+            paise = expected_total_paise % 100
+            upi_id = str(data.get("upi_id") or self.cfg.upi_id).strip()
+            uri = str(data.get("upi_intent") or "").strip()
+            if not uri and upi_id:
+                uri = "upi://pay?" + urllib.parse.urlencode({
+                    "pa": upi_id,
+                    "pn": self.cfg.store_name,
+                    "am": f"{Decimal(expected_total_paise) / Decimal(100):.2f}",
+                    "cu": "INR",
+                    "tr": oid,
+                    "tn": oid,
+                })
+            checkout_url = str(data.get("checkout_url") or "").strip()
+            qr_url = str(data.get("qr_url") or "").strip()
+            try:
+                self._run(
+                    "INSERT INTO pending_payments "
+                    "(user_id, order_id, amount, status, created_at, unique_paise, expected_paise, gateway, checkout_url, qr_url, upi_id) "
+                    "VALUES (?,?,?,'pending',?,?,?,'famgateway',?,?,?)",
+                    (user_id, oid, int(amount), now, paise, expected_total_paise, checkout_url, qr_url, upi_id),
+                )
+            except Exception as e:
+                log.warning(f"create_order insert error: {e}")
+                return None, "db", ""
+            return oid, "", uri
+
+        # Legacy local IMAP fallback (only if no FamGateway API key is set)
         paise = self._alloc_unique_paise(amount)
         if paise is None:
             return None, "too_many_open", ""
@@ -460,9 +630,9 @@ class FamPayGateway:
         oid = "RX" + time.strftime("%y%m%d%H%M%S", time.gmtime()) + secrets.token_hex(2).upper()
         try:
             self._run(
-                "INSERT INTO pending_payments (user_id, order_id, amount, status, created_at, unique_paise, expected_paise) "
-                "VALUES (?,?,?,'pending',?,?,?)",
-                (user_id, oid, amount, now, paise, expected_total_paise),
+                "INSERT INTO pending_payments (user_id, order_id, amount, status, created_at, unique_paise, expected_paise, gateway, upi_id) "
+                "VALUES (?,?,?,'pending',?,?,?,'imap',?)",
+                (user_id, oid, amount, now, paise, expected_total_paise, self.cfg.upi_id),
             )
         except Exception as e:
             log.warning(f"create_order insert error: {e}")
@@ -530,14 +700,44 @@ class FamPayGateway:
         finally:
             conn.close()
 
-    def verify_order(self, order_id):
-        """Verify payment via IMAP first, then API as fallback."""
+    def verify_gateway_order(self, order_id: str) -> tuple[str, str | None, dict]:
+        """Check a FamGateway order directly via /api/verify-order.php and credit if paid."""
         row = self.get_order(order_id)
-        if not row or not row["utr"]:
+        if not row:
+            return "not_found", None, {}
+        if row["status"] == "success":
+            return "already_success", row["utr"], {}
+        st, resp = fg_verify_order(self.cfg.fampay_api_key, order_id)
+        if st == "success":
+            utr = normalize_utr(resp.get("utr")) or str(resp.get("utr") or "").strip() or f"FG_{order_id}"
+            res = self._credit(row, utr)
+            if res == "credited":
+                return "credited", utr, resp
+            return res, utr, resp
+        if st == "expired":
+            self._run("UPDATE pending_payments SET status='expired' WHERE order_id=? AND status='pending'", (order_id,))
+            return "expired", None, resp
+        return st, None, resp
+
+    def verify_order(self, order_id):
+        """Verify payment via FamGateway API (for fg_ orders) or Gmail IMAP fallback."""
+        row = self.get_order(order_id)
+        if not row:
+            return "skip"
+        gw = (row["gateway"] if "gateway" in row.keys() else None) or ("famgateway" if str(order_id).startswith("fg_") else "imap")
+        if gw == "famgateway" and self.cfg.fampay_api_key:
+            st, _, _ = self.verify_gateway_order(order_id)
+            if st == "credited":
+                return "credited"
+            if st in ("duplicate_utr", "expired"):
+                return st
+            if st == "pending":
+                return "not_found"
+            return "error"
+
+        if not row["utr"]:
             return "skip"
         utr = row["utr"]
-
-        # Try IMAP first
         status, emails, _ = self.mail.search_utr(utr)
         if status == "ok":
             exp = row["expected_paise"] if row["expected_paise"] is not None else int(row["amount"]) * 100
@@ -551,25 +751,7 @@ class FamPayGateway:
                 if exp not in parse_all_amounts_paise(text):
                     continue
                 return self._credit(row, utr)
-
-        # Fall back to API if IMAP didn't verify
-        return self._verify_via_api(row, utr)
-
-    def _verify_via_api(self, order_row, utr):
-        """Verify payment through FamPay API."""
-        if not FAMPAY_API_KEY:
-            log.warning("FamPay API key not configured")
-            return "error"
-        exp = order_row["expected_paise"] if order_row["expected_paise"] is not None else int(order_row["amount"]) * 100
-        resp = _fampay_api_get("payments/search", {"utr": utr})
-        if not resp:
-            return "error"
-        parsed = _parse_api_payment(resp)
-        if not parsed or parsed["utr"] != utr.upper():
-            return "not_found"
-        if parsed["amount_paise"] != exp:
-            return "amount_mismatch"
-        return self._credit(order_row, utr)
+        return "not_found" if status == "ok" else "error"
 
     def auto_scan_all_pending(self):
         now = epoch_now()
@@ -577,9 +759,9 @@ class FamPayGateway:
         try:
             cur = conn.cursor()
             cur.execute(
-                "SELECT * FROM pending_payments WHERE status='pending' AND expected_paise IS NOT NULL "
+                "SELECT * FROM pending_payments WHERE status='pending' "
                 "AND created_at > ? AND created_at < ?",
-                (now - 3 * 3600, now - 5),
+                (now - 3 * 3600, now - 2),
             )
             orders = cur.fetchall()
         finally:
@@ -587,17 +769,31 @@ class FamPayGateway:
         if not orders:
             return []
 
-        by_paise = {}
+        credited = []
+        imap_orders = []
         for o in orders:
+            oid = o["order_id"]
+            gw = (o["gateway"] if "gateway" in o.keys() else None) or ("famgateway" if str(oid).startswith("fg_") else "imap")
+            if gw == "famgateway" and self.cfg.fampay_api_key:
+                st, utr, _ = self.verify_gateway_order(oid)
+                if st == "credited":
+                    credited.append((o, utr))
+            elif o["expected_paise"] is not None:
+                imap_orders.append(o)
+
+        if not imap_orders or not (self.cfg.gmail_address and self.cfg.gmail_app_password):
+            return credited
+
+        by_paise = {}
+        for o in imap_orders:
             by_paise.setdefault(int(o["expected_paise"]), []).append(o)
 
-        earliest = min(int(o["created_at"]) for o in orders)
+        earliest = min(int(o["created_at"]) for o in imap_orders)
         status, emails, err = self.mail.search_recent_payments(since_epoch=earliest - 600)
         if status != "ok":
             log.warning(f"auto_scan mail search failed: {err}")
-            return []
+            return credited
 
-        credited = []
         for msg in emails:
             dom = sender_domain(msg)
             if not domain_allowed(self.cfg, dom): continue
@@ -690,6 +886,405 @@ def approve_pending_order(oid: str):
         new_bal = bal_row["balance"] if bal_row else row["amount"]
     return "credited", row, new_bal
 
+KEY_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+def generate_panel_key_name() -> str:
+    p1 = "".join(secrets.choice(KEY_CHARS) for _ in range(4))
+    p2 = "".join(secrets.choice(KEY_CHARS) for _ in range(4))
+    return f"RM-{p1}-{p2}"
+
+def create_firebase_panel_key(duration_days: int, access_mode: str = "1") -> tuple[bool, str | None, str, str]:
+    """Create a live key directly in the Rehaan Mods Firebase RTDB panel."""
+    if not requests or not FIREBASE_PANEL_URL:
+        return False, None, "", "HTTP client or Firebase URL not configured."
+    days = max(1, int(duration_days or 1))
+    access = "∞" if str(access_mode) == "∞" else "1"
+    key_name = generate_panel_key_name()
+    now_ist = datetime.now(IST_TZ)
+    exp_ist = now_ist + timedelta(days=days)
+    rgtime = now_ist.strftime("%d-%m-%Y %H:%M")
+    validity = exp_ist.strftime("%d-%m-%Y %H:%M")
+    payload = {
+        "username": key_name,
+        "password": key_name,
+        "status": "active",
+        "rgtime": rgtime,
+        "validity": validity,
+        "access": access,
+        "device": "null",
+    }
+    url = f"{FIREBASE_PANEL_URL}/userinfo/{urllib.parse.quote(key_name, safe='')}.json"
+    try:
+        r = requests.put(url, json=payload, timeout=12)
+        if r.status_code in (200, 201):
+            return True, key_name, validity, ""
+        log.warning(f"Firebase panel PUT failed ({r.status_code}): {r.text[:200]}")
+        return False, None, "", f"Panel HTTP {r.status_code}"
+    except Exception as e:
+        log.warning(f"Firebase panel PUT error: {e}")
+        return False, None, "", str(e)
+
+def format_days_label(days: int) -> str:
+    if days >= 3650:
+        return f"Lifetime ({days}d)"
+    return f"{days} Day" if days == 1 else f"{days} Days"
+
+def format_access_label(access_mode: str) -> str:
+    return "Single Device (1)"
+
+def get_product_plans(pid: int):
+    with db() as con:
+        return con.execute(
+            "SELECT id, days, price FROM product_plans WHERE product_id=? ORDER BY days ASC",
+            (pid,),
+        ).fetchall()
+
+def resolve_auto_product_price(p_row, days: int) -> int | None:
+    """Return price for `days` on an auto-key product, or None if invalid."""
+    if days < 1 or days > 3650:
+        return None
+    plans = get_product_plans(int(p_row["id"]))
+    if plans:
+        for pl in plans:
+            if int(pl["days"]) == days:
+                return int(pl["price"])
+        return None
+    return int(p_row["price"]) * days
+
+def render_admin_product_details(pid: int):
+    with db() as con:
+        p = con.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        stock = con.execute("SELECT COUNT(*) FROM keys_stock WHERE product_id=? AND sold=0", (pid,)).fetchone()[0]
+        sold_cnt = con.execute("SELECT COUNT(*) FROM keys_stock WHERE product_id=? AND sold=1", (pid,)).fetchone()[0]
+    if not p:
+        return None, None
+    is_auto = bool(p["auto_key"])
+    plans = get_product_plans(pid) if is_auto else []
+    mode_lbl = "⚡ Auto Panel Key (1 Device)" if is_auto else "🔑 Manual Stock Keys"
+    if is_auto:
+        if plans:
+            plan_lines = ", ".join(f"{format_days_label(pl['days'])}: ₹{pl['price']}" for pl in plans)
+            extra = (
+                f"💵 <b>Fallback Rate:</b> ₹{p['price']}/day\n"
+                f"📅 <b>Day Plans:</b> {esc(plan_lines)}\n"
+                f"📱 <b>Device Access:</b> Single Device (1)\n"
+            )
+        else:
+            extra = (
+                f"💵 <b>Per-Day Price:</b> ₹{p['price']}/day\n"
+                f"📅 <b>Day Plans:</b> <i>Auto (1/3/7/15/30D + Custom)</i>\n"
+                f"📱 <b>Device Access:</b> Single Device (1)\n"
+            )
+    else:
+        extra = (
+            f"💵 <b>Price:</b> ₹{p['price']}\n"
+            f"📊 <b>Available Stock:</b> {stock}\n"
+        )
+    text = (
+        f"⚙️ <b>PRODUCT DETAILS</b>\n"
+        f"{GLOW_DIV}\n"
+        f"📦 <b>Name:</b> {esc(p['name'])}\n"
+        f"🔧 <b>Key Mode:</b> {mode_lbl}\n"
+        f"{extra}"
+        f"✅ <b>Sold Count:</b> {sold_cnt}\n"
+        f"{GLOW_DIV}\n"
+        f"<i>Select an action below:</i>"
+    )
+    rows = []
+    if is_auto:
+        rows.append([InlineKeyboardButton("📅 𝗠𝗔𝗡𝗔𝗚𝗘 𝗗𝗔𝗬 𝗣𝗟𝗔𝗡𝗦 (𝗣𝗥𝗜𝗖𝗘)", callback_data=f"ad:plans:{pid}")])
+    else:
+        rows.append([
+            InlineKeyboardButton("➕ 𝗔𝗗𝗗 𝗞𝗘𝗬𝗦", callback_data=f"ad:bulkprod:{pid}"),
+            InlineKeyboardButton("🔑 𝗩𝗜𝗘𝗪 𝗦𝗧𝗢𝗖𝗞", callback_data=f"ad:viewkeys:{pid}"),
+        ])
+    price_btn_lbl = "💵 𝗘𝗗𝗜𝗧 𝗣𝗘𝗥-𝗗𝗔𝗬 ₹" if is_auto else "💵 𝗘𝗗𝗜𝗧 𝗣𝗥𝗜𝗖𝗘"
+    rows.append([
+        InlineKeyboardButton("✏️ 𝗘𝗗𝗜𝗧 𝗡𝗔𝗠𝗘", callback_data=f"ad:editname:{pid}"),
+        InlineKeyboardButton(price_btn_lbl, callback_data=f"ad:editprice:{pid}"),
+    ])
+    switch_lbl = "🔑 Switch to Manual Stock" if is_auto else "⚡ Switch to Auto Panel Key (1 Device)"
+    rows.append([InlineKeyboardButton(switch_lbl, callback_data=f"ad:togglemode:{pid}")])
+    rows.append([InlineKeyboardButton("🗑️ 𝗗𝗘𝗟𝗘𝗧𝗘 𝗣𝗥𝗢𝗗𝗨𝗖𝗧", callback_data=f"ad:delprod_confirm:{pid}")])
+    rows.append([InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞", callback_data="ad:products")])
+    return text, InlineKeyboardMarkup(rows)
+
+def render_admin_plans_view(pid: int):
+    with db() as con:
+        p = con.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        return None, None
+    plans = get_product_plans(pid)
+    buttons = []
+    lines = []
+    for pl in plans:
+        lbl = f"{format_days_label(int(pl['days']))} — ₹{pl['price']}"
+        lines.append(f"• <b>{lbl}</b>")
+        buttons.append([InlineKeyboardButton(f"🗑️ Remove {lbl}", callback_data=f"ad:plan_rm:{pid}:{pl['id']}")])
+    buttons.append([InlineKeyboardButton("➕ 𝗔𝗗𝗗 / 𝗨𝗣𝗗𝗔𝗧𝗘 𝗗𝗔𝗬 𝗣𝗟𝗔𝗡", callback_data=f"ad:plan_add:{pid}")])
+    buttons.append([InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞", callback_data=f"ad:manage:{pid}")])
+    body = "\n".join(lines) if lines else (
+        f"<i>No custom plans added yet.\n"
+        f"Buyers currently pay ₹{p['price']}/day (1, 3, 7, 15, 30 days or custom days).</i>"
+    )
+    text = (
+        f"📅 <b>DAY PLANS: {esc(p['name'])}</b>\n"
+        f"{GLOW_DIV}\n"
+        f"{body}\n\n"
+        f"<i>Add specific day plans & prices (e.g., 1 Day = ₹20, 7 Days = ₹100, 30 Days = ₹300):</i>"
+    )
+    return text, InlineKeyboardMarkup(buttons)
+
+def build_buyer_days_view(p_row):
+    pid = int(p_row["id"])
+    plans = get_product_plans(pid)
+    buttons = []
+    if plans:
+        for pl in plans:
+            d = int(pl["days"])
+            pr = int(pl["price"])
+            buttons.append([InlineKeyboardButton(f"⏳ {format_days_label(d)} — ₹{pr}", callback_data=f"buy_days:{pid}:{d}")])
+    else:
+        rate = int(p_row["price"])
+        for d in (1, 3, 7, 15, 30):
+            buttons.append([InlineKeyboardButton(f"⏳ {format_days_label(d)} — ₹{rate * d}", callback_data=f"buy_days:{pid}:{d}")])
+        buttons.append([InlineKeyboardButton(f"✏️ Custom Days (₹{rate}/day)", callback_data=f"buy_custom:{pid}")])
+    buttons.append([InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞 𝗧𝗢 𝗠𝗔𝗥𝗞𝗘𝗧𝗣𝗟𝗔𝗖𝗘", callback_data="shop")])
+    text = (
+        f"🛒 <b>{esc(p_row['name'])}</b>\n"
+        f"{GLOW_DIV}\n"
+        f"📱 <b>Device Limit:</b> Single Device (1 Key = 1 Device)\n"
+        f"⚡ <b>Delivery:</b> Instant Auto-Key\n\n"
+        f"⏳ <i>Select how many days you want to buy:</i>"
+    )
+    return text, InlineKeyboardMarkup(buttons)
+
+def days_picker_keyboard(prefix: str, back_cb: str):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("1 Day", callback_data=f"{prefix}:1"),
+         InlineKeyboardButton("3 Days", callback_data=f"{prefix}:3"),
+         InlineKeyboardButton("7 Days", callback_data=f"{prefix}:7")],
+        [InlineKeyboardButton("15 Days", callback_data=f"{prefix}:15"),
+         InlineKeyboardButton("30 Days", callback_data=f"{prefix}:30"),
+         InlineKeyboardButton("90 Days", callback_data=f"{prefix}:90")],
+        [InlineKeyboardButton("365 Days (1Y)", callback_data=f"{prefix}:365"),
+         InlineKeyboardButton("Lifetime (3650d)", callback_data=f"{prefix}:3650")],
+        [InlineKeyboardButton("🔙 BACK", callback_data=back_cb)],
+    ])
+
+def _display_name(name: str | None, username: str | None, uid: int) -> str:
+    clean = (name or "").strip()
+    if clean:
+        return clean
+    if username:
+        return f"@{username}"
+    return f"User {uid}"
+
+def _medal(rank: int) -> str:
+    return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"{rank}.")
+
+def build_refer_view(uid: int, bot_username: str):
+    """Return (text, reply_markup) for the Refer & Earn screen."""
+    with db() as con:
+        row = con.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(bonus), 0) AS earned FROM referrals WHERE referrer_id=?",
+            (uid,),
+        ).fetchone()
+        bal_row = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+    ref_cnt = row["cnt"] if row else 0
+    earned = row["earned"] if row else 0
+    bal = bal_row["balance"] if bal_row else 0
+
+    link = f"https://t.me/{bot_username}?start=ref_{uid}" if bot_username else f"ref_{uid}"
+    share_msg = f"🔥 Join {STORE_NAME} for instant auto-delivery keys & earn rewards!"
+    share_url = (
+        f"https://t.me/share/url?url={urllib.parse.quote(link)}"
+        f"&text={urllib.parse.quote(share_msg)}"
+    )
+    text = (
+        f"🎁 <b>𝑹𝑬𝑭𝑬𝑹 & 𝑬𝑨𝑹𝑵</b> 🎁\n"
+        f"{GLOW_DIV}\n"
+        f"💸 <b>Reward Per Refer:</b> <u>₹{REFERRAL_BONUS}</u>\n\n"
+        f"<blockquote>👥 <b>Total Referrals:</b> {ref_cnt}\n"
+        f"💰 <b>Total Earned:</b> ₹{earned}\n"
+        f"💠 <b>Wallet Balance:</b> ₹{bal}</blockquote>\n\n"
+        f"🔗 <b>Your Invite Link (Tap to Copy):</b>\n"
+        f"<code>{esc(link)}</code>\n\n"
+        f"📌 <i>Share your link with friends. When a new user starts the bot using your link, "
+        f"you instantly get ₹{REFERRAL_BONUS} in your wallet!</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📤 𝗦𝗛𝗔𝗥𝗘 𝗥𝗘𝗙𝗘𝗥 𝗟𝗜𝗡𝗞", url=share_url)],
+        [InlineKeyboardButton("🏆 𝗟𝗘𝗔𝗗𝗘𝗥𝗕𝗢𝗔𝗥𝗗", callback_data="lb:ref")],
+        [InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞 𝗧𝗢 𝗠𝗘𝗡𝗨", callback_data="home")],
+    ])
+    return text, kb
+
+def build_leaderboard_view(uid: int, mode: str = "ref"):
+    """Return (text, reply_markup) for Top Referrers ('ref') or Top Buyers ('buyers')."""
+    if mode == "buyers":
+        with db() as con:
+            rows = con.execute(
+                "SELECT o.user_id AS uid, u.first_name, u.username, "
+                "COUNT(*) AS cnt, COALESCE(SUM(o.amount), 0) AS total "
+                "FROM orders o LEFT JOIN users u ON u.user_id=o.user_id "
+                "GROUP BY o.user_id ORDER BY total DESC, cnt DESC, o.user_id ASC LIMIT 10"
+            ).fetchall()
+            all_ranked = con.execute(
+                "SELECT o.user_id AS uid, COUNT(*) AS cnt, COALESCE(SUM(o.amount), 0) AS total "
+                "FROM orders o GROUP BY o.user_id ORDER BY total DESC, cnt DESC, o.user_id ASC"
+            ).fetchall()
+        title = "💎 <b>𝑻𝑶𝑷 𝑩𝑼𝒀𝑬𝑹𝑺 𝑳𝑬𝑨𝑫𝑬𝑹𝑩𝑶𝑨𝑹𝑫</b> 💎"
+        empty_msg = "<i>No purchases yet. Be the first on the board!</i>"
+        lines = []
+        for idx, r in enumerate(rows, 1):
+            label = esc(_display_name(r["first_name"], r["username"], r["uid"]))
+            you_tag = " <b>(You)</b>" if r["uid"] == uid else ""
+            lines.append(f"{_medal(idx)} <b>{label}</b>{you_tag} — ₹{r['total']} <i>({r['cnt']} orders)</i>")
+        my_rank = next((i for i, r in enumerate(all_ranked, 1) if r["uid"] == uid), None)
+        my_row = next((r for r in all_ranked if r["uid"] == uid), None)
+        footer = (
+            f"📍 <b>Your Rank:</b> #{my_rank} | ₹{my_row['total']} ({my_row['cnt']} orders)"
+            if my_rank and my_row
+            else "📍 <b>Your Rank:</b> Unranked <i>(Make a purchase to enter!)</i>"
+        )
+    else:
+        with db() as con:
+            rows = con.execute(
+                "SELECT r.referrer_id AS uid, u.first_name, u.username, "
+                "COUNT(*) AS cnt, COALESCE(SUM(r.bonus), 0) AS total "
+                "FROM referrals r LEFT JOIN users u ON u.user_id=r.referrer_id "
+                "GROUP BY r.referrer_id ORDER BY cnt DESC, total DESC, r.referrer_id ASC LIMIT 10"
+            ).fetchall()
+            all_ranked = con.execute(
+                "SELECT referrer_id AS uid, COUNT(*) AS cnt, COALESCE(SUM(bonus), 0) AS total "
+                "FROM referrals GROUP BY referrer_id ORDER BY cnt DESC, total DESC, referrer_id ASC"
+            ).fetchall()
+        title = "🏆 <b>𝑻𝑶𝑷 𝑹𝑬𝑭𝑬𝑹𝑹𝑬𝑹𝑺 𝑳𝑬𝑨𝑫𝑬𝑹𝑩𝑶𝑨𝑹𝑫</b> 🏆"
+        empty_msg = f"<i>No referrals yet. Share your link & earn ₹{REFERRAL_BONUS}/refer!</i>"
+        lines = []
+        for idx, r in enumerate(rows, 1):
+            label = esc(_display_name(r["first_name"], r["username"], r["uid"]))
+            you_tag = " <b>(You)</b>" if r["uid"] == uid else ""
+            lines.append(f"{_medal(idx)} <b>{label}</b>{you_tag} — {r['cnt']} refers <i>(₹{r['total']})</i>")
+        my_rank = next((i for i, r in enumerate(all_ranked, 1) if r["uid"] == uid), None)
+        my_row = next((r for r in all_ranked if r["uid"] == uid), None)
+        footer = (
+            f"📍 <b>Your Rank:</b> #{my_rank} | {my_row['cnt']} refers (₹{my_row['total']})"
+            if my_rank and my_row
+            else f"📍 <b>Your Rank:</b> Unranked <i>(Invite friends for ₹{REFERRAL_BONUS}/refer!)</i>"
+        )
+
+    body = "\n".join(lines) if lines else empty_msg
+    text = f"{title}\n{GLOW_DIV}\n{body}\n{GLOW_DIV}\n{footer}"
+    ref_btn = "✅ 🎁 Top Referrers" if mode != "buyers" else "🎁 Top Referrers"
+    buy_btn = "✅ 💎 Top Buyers" if mode == "buyers" else "💎 Top Buyers"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(ref_btn, callback_data="lb:ref"),
+         InlineKeyboardButton(buy_btn, callback_data="lb:buyers")],
+        [InlineKeyboardButton("🎁 𝗠𝗬 𝗥𝗘𝗙𝗘𝗥 𝗟𝗜𝗡𝗞", callback_data="refer")],
+        [InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞 𝗧𝗢 𝗠𝗘𝗡𝗨", callback_data="home")],
+    ])
+    return text, kb
+
+def get_force_channels():
+    with db() as con:
+        return con.execute("SELECT id, chat_id, title, invite_link FROM force_channels ORDER BY id").fetchall()
+
+def _parse_chat_ref(raw_chat_id: str):
+    s = str(raw_chat_id).strip()
+    if re.fullmatch(r"-?\d+", s):
+        return int(s)
+    return s
+
+def has_user_passed_fsub(uid: int) -> bool:
+    with db() as con:
+        r = con.execute("SELECT fsub_passed FROM users WHERE user_id=?", (uid,)).fetchone()
+        return bool(r and r["fsub_passed"])
+
+def mark_user_fsub_passed(uid: int, passed: bool = True) -> None:
+    with db() as con:
+        con.execute("UPDATE users SET fsub_passed=? WHERE user_id=?", (1 if passed else 0, uid))
+
+async def get_unjoined_channels(bot, uid: int, strict_only: bool = False):
+    """Return list of force_channels rows that the user still needs to join/claim."""
+    channels = get_force_channels()
+    if not channels:
+        return []
+    passed = has_user_passed_fsub(uid)
+    unjoined = []
+    for ch in channels:
+        chat_ref = _parse_chat_ref(ch["chat_id"])
+        try:
+            member = await bot.get_chat_member(chat_id=chat_ref, user_id=uid)
+            status = getattr(member, "status", None)
+            if status in ("left", "kicked"):
+                unjoined.append(ch)
+        except Exception as e:
+            log.warning(f"force_join check failed for {ch['chat_id']}: {e}")
+            # If bot is not admin in this channel ("Member list is inaccessible"),
+            # still show the channel until the user taps Claim (unless strict_only=True during Claim).
+            if not strict_only and not passed:
+                unjoined.append(ch)
+    return unjoined
+
+def build_force_join_view(unjoined):
+    buttons = []
+    row = []
+    for ch in unjoined:
+        row.append(InlineKeyboardButton("Join", url=ch["invite_link"]))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton("✅ Approve Joining", callback_data="fsub:verify")])
+    text = (
+        f"🍃 <b>Welcome To The Bot !!</b>\n\n"
+        f"🛡️ <b>Join The Channels Below</b>\n\n"
+        f"✅ <b>After Joining Tap Approve Joining</b>"
+    )
+    return text, InlineKeyboardMarkup(buttons)
+
+async def notify_referrer_bonus(bot, referrer_id: int, new_uid: int, new_name: str):
+    try:
+        with db() as con:
+            ref_bal = con.execute("SELECT balance FROM users WHERE user_id=?", (referrer_id,)).fetchone()["balance"]
+            ref_cnt = con.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (referrer_id,)).fetchone()[0]
+        await bot.send_message(
+            chat_id=referrer_id,
+            text=(
+                f"🎉 <b>𝑵𝑬𝑾 𝑹𝑬𝑭𝑬𝑹𝑹𝑨𝑳 𝑩𝑶𝑵𝑼𝑺!</b> 🎉\n"
+                f"{GLOW_DIV}\n"
+                f"👤 <b>New User:</b> {esc(new_name)} (<code>{new_uid}</code>)\n"
+                f"💰 <b>Reward Credited:</b> +₹{REFERRAL_BONUS}\n"
+                f"👥 <b>Total Referrals:</b> {ref_cnt}\n"
+                f"💠 <b>New Wallet Balance:</b> ₹{ref_bal}"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        log.warning(f"notify referrer {referrer_id} failed: {e}")
+
+def build_welcome_message(uid: int, first_name: str, joined_via_ref: bool = False) -> str:
+    name = esc(first_name or "User")
+    ref_line = "🎁 <i>Joined via referral link!</i>\n\n" if joined_via_ref else ""
+    return (
+        f"🌟 <b>𝑾𝑬𝑳𝑪𝑶𝑴𝑬 𝑻𝑶 𝑻𝑯𝑬 𝑯𝑼𝑩</b> 🌟\n"
+        f"{GLOW_DIV}\n"
+        f"👑 <b>{esc(STORE_NAME)}</b>\n"
+        f"{GLOW_DIV}\n\n"
+        f"<blockquote>🛡️ <b>100% Secure & Verified</b>\n"
+        f"⚡ <b>Instant Auto-Delivery</b>\n"
+        f"💎 <b>High Quality Products</b></blockquote>\n\n"
+        f"👤 <b>Customer:</b> <u>{name}</u>\n"
+        f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
+        f"📂 <b>Category:</b> <i>{esc(CATEGORY)}</i>\n"
+        f"🎁 <b>Refer & Earn:</b> ₹{REFERRAL_BONUS} per invite\n\n"
+        f"{ref_line}"
+        f"{NEON_BOX}<i>Select an option below:</i>"
+    )
+
 # ═══════════════════════════════════════════════════════════════
 # KEYBOARDS
 # ═══════════════════════════════════════════════════════════════
@@ -697,7 +1292,9 @@ def main_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔥 𝗕𝗥𝗢𝗪𝗦𝗘 𝗠𝗔𝗥𝗞𝗘𝗧𝗣𝗟𝗔𝗖𝗘", callback_data="shop")],
         [InlineKeyboardButton("💠 𝗪𝗔𝗟𝗟𝗘𝗧", callback_data="balance"), InlineKeyboardButton("⚡ 𝗔𝗗𝗗 𝗙𝗨𝗡𝗗𝗦", callback_data="deposit")],
-        [InlineKeyboardButton("🧾 𝗠𝗬 𝗢𝗥𝗗𝗘𝗥𝗦", callback_data="orders")],
+        [InlineKeyboardButton("🧾 𝗠𝗬 𝗢𝗥𝗗𝗘𝗥𝗦", callback_data="orders"), InlineKeyboardButton(f"🎁 𝗥𝗘𝗙𝗘𝗥 (₹{REFERRAL_BONUS})", callback_data="refer")],
+        [InlineKeyboardButton("🏆 𝗟𝗘𝗔𝗗𝗘𝗥𝗕𝗢𝗔𝗥𝗗", callback_data="leaderboard")],
+        [InlineKeyboardButton("💎 𝗕𝗨𝗬𝗘𝗥 𝗟𝗘𝗔𝗗𝗘𝗥𝗕𝗢𝗔𝗥𝗗", callback_data="buyer_leaderboard")],
         [InlineKeyboardButton("🆘 𝗛𝗘𝗟𝗣 & 𝗦𝗨𝗣𝗣𝗢𝗥𝗧", callback_data="support")]
     ])
 
@@ -711,9 +1308,10 @@ def admin_keyboard():
          InlineKeyboardButton("📜 𝗦𝗔𝗟𝗘𝗦 𝗛𝗜𝗦𝗧𝗢𝗥𝗬", callback_data="ad:sales")],
         [InlineKeyboardButton("📢 𝗕𝗥𝗢𝗔𝗗𝗖𝗔𝗦𝗧", callback_data="ad:broadcast"),
          InlineKeyboardButton("👥 𝗨𝗦𝗘𝗥 𝗠𝗔𝗡𝗔𝗚𝗘𝗥", callback_data="ad:users")],
-        [InlineKeyboardButton("👑 𝗔𝗗𝗠𝗜𝗡𝗜𝗦𝗧𝗥𝗔𝗧𝗢𝗥𝗦", callback_data="ad:admins"),
-         InlineKeyboardButton("🔒 𝗟𝗢𝗖𝗞 𝗔𝗗𝗠𝗜𝗡", callback_data="ad:lock")],
-        [InlineKeyboardButton("🔙 𝗠𝗔𝗜𝗡 𝗠𝗘𝗡𝗨", callback_data="home")]
+        [InlineKeyboardButton("🔗 𝗙𝗢𝗥𝗖𝗘 𝗝𝗢𝗜𝗡", callback_data="ad:fsub"),
+         InlineKeyboardButton("👑 𝗔𝗗𝗠𝗜𝗡𝗜𝗦𝗧𝗥𝗔𝗧𝗢𝗥𝗦", callback_data="ad:admins")],
+        [InlineKeyboardButton("🔒 𝗟𝗢𝗖𝗞 𝗔𝗗𝗠𝗜𝗡", callback_data="ad:lock"),
+         InlineKeyboardButton("🔙 𝗠𝗔𝗜𝗡 𝗠𝗘𝗡𝗨", callback_data="home")]
     ])
 
 def support_keyboard():
@@ -728,33 +1326,77 @@ def support_keyboard():
 # ═══════════════════════════════════════════════════════════════
 # HANDLERS
 # ═══════════════════════════════════════════════════════════════
+def parse_referrer_id(args) -> int | None:
+    if not args:
+        return None
+    arg = str(args[0]).strip()
+    m = re.fullmatch(r"(?:ref_)?(\d+)", arg, re.I)
+    return int(m.group(1)) if m else None
+
+async def get_bot_username(bot) -> str:
+    uname = getattr(bot, "username", None)
+    if uname:
+        return uname
+    try:
+        me = await bot.get_me()
+        return getattr(me, "username", "") or ""
+    except Exception:
+        return ""
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or not update.message:
         return
     uid = update.effective_user.id
     STATES.pop(uid, None)
     ADMIN_STATES.pop(uid, None)
-    with db() as con:
-        con.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (uid,))
-    name = esc(update.effective_user.first_name or "User")
+
+    ref_id = parse_referrer_id(getattr(context, "args", None))
+    _, credited_referrer = register_user_and_referral(update.effective_user, referrer_id=ref_id)
+    raw_name = update.effective_user.first_name or "User"
+
+    unjoined = await get_unjoined_channels(context.bot, uid)
+    if unjoined:
+        fj_text, fj_kb = build_force_join_view(unjoined)
+        return await update.message.reply_text(fj_text, reply_markup=fj_kb, parse_mode="HTML")
+
+    if not credited_referrer:
+        credited_referrer = award_pending_referral(uid)
+    if credited_referrer:
+        await notify_referrer_bonus(context.bot, credited_referrer, uid, raw_name)
+
     await update.effective_chat.send_action(ChatAction.TYPING)
     await asyncio.sleep(0.3)
     await safe_dice(context.bot, update.effective_chat.id, "🎲")
 
-    text = (
-        f"🌟 <b>𝑾𝑬𝑳𝑪𝑶𝑴𝑬 𝑻𝑶 𝑻𝑯𝑬 𝑯𝑼𝑩</b> 🌟\n"
-        f"{GLOW_DIV}\n"
-        f"👑 <b>{esc(STORE_NAME)}</b>\n"
-        f"{GLOW_DIV}\n\n"
-        f"<blockquote>🛡️ <b>100% Secure & Verified</b>\n"
-        f"⚡ <b>Instant Auto-Delivery</b>\n"
-        f"💎 <b>High Quality Products</b></blockquote>\n\n"
-        f"👤 <b>Customer:</b> <u>{name}</u>\n"
-        f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
-        f"📂 <b>Category:</b> <i>{esc(CATEGORY)}</i>\n\n"
-        f"{NEON_BOX}<i>Select an option below:</i>"
-    )
+    text = build_welcome_message(uid, raw_name, joined_via_ref=bool(credited_referrer))
     await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="HTML")
+
+async def refer_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not update.message:
+        return
+    uid = update.effective_user.id
+    STATES.pop(uid, None)
+    register_user_and_referral(update.effective_user)
+    unjoined = await get_unjoined_channels(context.bot, uid)
+    if unjoined:
+        fj_text, fj_kb = build_force_join_view(unjoined)
+        return await update.message.reply_text(fj_text, reply_markup=fj_kb, parse_mode="HTML")
+    bot_username = await get_bot_username(context.bot)
+    text, kb = build_refer_view(uid, bot_username)
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not update.message:
+        return
+    uid = update.effective_user.id
+    STATES.pop(uid, None)
+    register_user_and_referral(update.effective_user)
+    unjoined = await get_unjoined_channels(context.bot, uid)
+    if unjoined:
+        fj_text, fj_kb = build_force_join_view(unjoined)
+        return await update.message.reply_text(fj_text, reply_markup=fj_kb, parse_mode="HTML")
+    text, kb = build_leaderboard_view(uid, mode="ref")
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or not update.message:
@@ -818,7 +1460,8 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_products(chat_id, context):
     with db() as con:
         rows = con.execute("""
-            SELECT p.id,p.name,p.price,COUNT(k.id) AS stock
+            SELECT p.id, p.name, p.price, p.auto_key, COUNT(k.id) AS stock,
+                   (SELECT MIN(pp.price) FROM product_plans pp WHERE pp.product_id=p.id) AS min_plan_price
             FROM products p LEFT JOIN keys_stock k ON k.product_id=p.id AND k.sold=0
             WHERE p.active=1 GROUP BY p.id ORDER BY p.id DESC
         """).fetchall()
@@ -831,16 +1474,173 @@ async def show_products(chat_id, context):
         )
     buttons = []
     for p in rows:
-        icon = "🟢" if p['stock'] > 0 else "🔴"
-        stock_label = f"{p['stock']} in stock" if p['stock'] > 0 else "Out of stock"
-        buttons.append([InlineKeyboardButton(f"{icon} {p['name']} | ₹{p['price']} ({stock_label})", callback_data=f"buy:{p['id']}")])
+        if p["auto_key"]:
+            if p["min_plan_price"] is not None:
+                price_lbl = f"From ₹{p['min_plan_price']}"
+            else:
+                price_lbl = f"₹{p['price']}/day"
+            buttons.append([InlineKeyboardButton(
+                f"🟢 {p['name']} | {price_lbl}",
+                callback_data=f"prod:{p['id']}",
+            )])
+        else:
+            icon = "🟢" if p["stock"] > 0 else "🔴"
+            stock_label = f"{p['stock']} in stock" if p["stock"] > 0 else "Out of stock"
+            buttons.append([InlineKeyboardButton(
+                f"{icon} {p['name']} | ₹{p['price']} ({stock_label})",
+                callback_data=f"buy:{p['id']}",
+            )])
     buttons.append([InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞 𝗧𝗢 𝗠𝗘𝗡𝗨", callback_data="home")])
     text = (
         f"🛍️ <b>𝑴𝑨𝑹𝑲𝑬𝑻𝑷𝑳𝑨𝑪𝑬</b> 🛍️\n"
         f"{GLOW_DIV}\n"
-        f"📦 <i>Select a product below to purchase:</i>"
+        f"📦 <i>Select a product below to choose days & purchase:</i>"
     )
     await context.bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+
+async def execute_purchase(context, reply_target, uid: int, pid: int, chosen_days: int | None = None):
+    """Shared purchase executor for both Auto Panel Key (1-device, variable days) and Manual Stock products."""
+    async with get_user_lock(uid):
+        msg = await reply_target.reply_text("🔄 <i>Processing your order...</i>", parse_mode="HTML")
+        await animate_loading(msg, "🛒 <b>Checking availability...</b>", frames=3)
+
+        with db() as con:
+            p_row = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+            u_row = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+
+        if not p_row:
+            try: await msg.delete()
+            except Exception: pass
+            return await reply_target.reply_text("❌ Product not found.")
+
+        p_dict = dict(p_row)
+        bal_now = u_row["balance"] if u_row else 0
+        is_auto = bool(p_dict.get("auto_key"))
+
+        if is_auto:
+            days = int(chosen_days or p_dict.get("duration_days") or 1)
+            charge_amount = resolve_auto_product_price(p_row, days)
+            if charge_amount is None:
+                try: await msg.delete()
+                except Exception: pass
+                return await reply_target.reply_text("❌ Invalid days plan selected.")
+        else:
+            days = 0
+            charge_amount = int(p_dict["price"])
+
+        if bal_now < charge_amount:
+            try: await msg.delete()
+            except Exception: pass
+            return await reply_target.reply_text(
+                f"❌ <b>INSUFFICIENT BALANCE</b>\n\n💰 <b>Price:</b> ₹{charge_amount}\n💵 <b>Your Balance:</b> ₹{bal_now}",
+                parse_mode="HTML",
+            )
+
+        result = None
+        validity_str = ""
+        if is_auto:
+            # Always 1-device key on Rehaan Mods Firebase Panel
+            ok, gen_key, validity_str, gen_err = await asyncio.to_thread(
+                create_firebase_panel_key, days, "1"
+            )
+            if not ok or not gen_key:
+                try: await msg.delete()
+                except Exception: pass
+                log.warning(f"Panel key generation failed for uid={uid} pid={pid}: {gen_err}")
+                return await reply_target.reply_text(
+                    f"❌ <b>Key Server Error:</b> {esc(gen_err)}\n<i>No balance was deducted. Please try again.</i>",
+                    parse_mode="HTML",
+                )
+            with db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                p_chk = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+                u_chk = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+                if not p_chk:
+                    result = ("err", "❌ Product not found.")
+                else:
+                    recheck_price = resolve_auto_product_price(p_chk, days)
+                    if recheck_price is None:
+                        result = ("err", "❌ Invalid days plan selected.")
+                    elif not u_chk or u_chk["balance"] < recheck_price:
+                        b = u_chk["balance"] if u_chk else 0
+                        result = ("err", f"❌ <b>INSUFFICIENT BALANCE</b>\n\n💰 <b>Price:</b> ₹{recheck_price}\n💵 <b>Your Balance:</b> ₹{b}")
+                    else:
+                        con.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (recheck_price, uid))
+                        con.execute(
+                            "INSERT INTO orders(user_id,product_id,amount,key_text,created_at) VALUES(?,?,?,?,?)",
+                            (uid, pid, recheck_price, gen_key, datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M")),
+                        )
+                        order_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+                        result = ("ok", dict(p_chk), gen_key, order_id, recheck_price)
+        else:
+            with db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+                user = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+                key_row = con.execute(
+                    "SELECT id,key_text FROM keys_stock WHERE product_id=? AND sold=0 ORDER BY id LIMIT 1",
+                    (pid,),
+                ).fetchone()
+                if not p:
+                    result = ("err", "❌ Product not found.")
+                elif not key_row:
+                    result = ("err", "❌ <b>OUT OF STOCK</b>")
+                elif not user or user["balance"] < p["price"]:
+                    bal = user["balance"] if user else 0
+                    result = ("err", f"❌ <b>INSUFFICIENT BALANCE</b>\n\n💰 <b>Price:</b> ₹{p['price']}\n💵 <b>Your Balance:</b> ₹{bal}")
+                else:
+                    con.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (p["price"], uid))
+                    con.execute("UPDATE keys_stock SET sold=1 WHERE id=? AND sold=0", (key_row["id"],))
+                    con.execute(
+                        "INSERT INTO orders(user_id,product_id,amount,key_text,created_at) VALUES(?,?,?,?,?)",
+                        (uid, pid, p["price"], key_row["key_text"], datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M")),
+                    )
+                    order_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    result = ("ok", dict(p), key_row["key_text"], order_id, p["price"])
+
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        if result[0] == "err":
+            return await reply_target.reply_text(result[1], parse_mode="HTML")
+        _, p, key_text, order_id, paid_amt = result
+        extra_meta = ""
+        if p.get("auto_key"):
+            days_lbl = format_days_label(days)
+            extra_meta = (
+                f"⏳ <b>Validity:</b> {esc(days_lbl)} (Exp: <code>{esc(validity_str)}</code>)\n"
+                f"📱 <b>Access:</b> Single Device (1)\n"
+            )
+        success_text = (
+            f"🟢 <b>𝑶𝑹𝑫𝑬𝑹 𝑪𝑶𝑴𝑷𝑳𝑬𝑻𝑬𝑫</b> 🟢\n"
+            f"{GLOW_DIV}\n"
+            f"📦 <b>Product:</b> {esc(p['name'])}\n"
+            f"💵 <b>Price:</b> ₹{paid_amt}\n"
+            f"🆔 <b>Order ID:</b> #{order_id}\n"
+            f"{extra_meta}\n"
+            f"<blockquote>🔑 <b>YOUR LICENSE KEY:</b>\n"
+            f"<code>{esc(key_text)}</code></blockquote>\n\n"
+            f"📲 <b>APK Download Channel:</b> {esc(APK_CHANNEL_URL)}\n"
+            f"⚠️ <i>Save this key securely!</i>"
+        )
+        apk_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📲 𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗 𝗔𝗣𝗞", url=APK_CHANNEL_URL)],
+            [InlineKeyboardButton("🔙 𝗠𝗔𝗜𝗡 𝗠𝗘𝗡𝗨", callback_data="home")],
+        ])
+        try:
+            await context.bot.send_message(chat_id=uid, text=success_text, reply_markup=apk_kb, parse_mode="HTML")
+        except Exception as e:
+            log.error(f"HTML key message failed: {e}")
+            await context.bot.send_message(
+                chat_id=uid,
+                text=(
+                    f"ORDER COMPLETED\nProduct: {p['name']}\nPrice: Rs {paid_amt}\nOrder ID: #{order_id}\n\n"
+                    f"YOUR KEY:\n{key_text}\n\nAPK Download: {APK_CHANNEL_URL}"
+                ),
+                reply_markup=apk_kb,
+            )
+        await safe_dice(context.bot, uid, "🎯")
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -848,8 +1648,49 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not q.from_user or not q.message or not q.data:
         return
     uid, data = q.from_user.id, q.data
-    with db() as con:
-        con.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (uid,))
+    register_user_and_referral(q.from_user)
+
+    if data == "fsub:verify":
+        unjoined = await get_unjoined_channels(context.bot, uid, strict_only=True)
+        if unjoined:
+            mark_user_fsub_passed(uid, False)
+            fj_text, fj_kb = build_force_join_view(unjoined)
+            try:
+                return await q.message.edit_text(
+                    f"❌ <b>Please join all channels first!</b>\n\n{fj_text}",
+                    reply_markup=fj_kb,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                return await q.message.reply_text(
+                    f"❌ <b>Please join all channels first!</b>\n\n{fj_text}",
+                    reply_markup=fj_kb,
+                    parse_mode="HTML",
+                )
+        mark_user_fsub_passed(uid, True)
+        credited_referrer = award_pending_referral(uid)
+        raw_name = q.from_user.first_name or "User"
+        if credited_referrer:
+            await notify_referrer_bonus(context.bot, credited_referrer, uid, raw_name)
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        await safe_dice(context.bot, q.message.chat_id, "🎲")
+        welcome_text = build_welcome_message(uid, raw_name, joined_via_ref=bool(credited_referrer))
+        return await context.bot.send_message(
+            chat_id=q.message.chat_id,
+            text=welcome_text,
+            reply_markup=main_keyboard(),
+            parse_mode="HTML",
+        )
+
+    if not data.startswith("ad:") and not data.startswith("help:") and data != "support":
+        unjoined = await get_unjoined_channels(context.bot, uid)
+        if unjoined:
+            STATES.pop(uid, None)
+            fj_text, fj_kb = build_force_join_view(unjoined)
+            return await q.message.reply_text(fj_text, reply_markup=fj_kb, parse_mode="HTML")
 
     if data == "home":
         STATES.pop(uid, None)
@@ -857,6 +1698,23 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "shop":
         STATES.pop(uid, None)
         return await show_products(q.message.chat_id, context)
+
+    if data == "refer":
+        STATES.pop(uid, None)
+        bot_username = await get_bot_username(context.bot)
+        text, kb = build_refer_view(uid, bot_username)
+        return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    if data in ("leaderboard", "buyer_leaderboard", "lb:ref", "lb:buyers"):
+        STATES.pop(uid, None)
+        mode = "buyers" if data in ("buyer_leaderboard", "lb:buyers") else "ref"
+        text, kb = build_leaderboard_view(uid, mode=mode)
+        if data in ("lb:ref", "lb:buyers"):
+            try:
+                return await q.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+            except Exception:
+                pass
+        return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
     if data == "support":
         STATES.pop(uid, None)
@@ -957,66 +1815,53 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text += entry
         return await q.message.reply_text(text, parse_mode="HTML")
 
+    if data.startswith("prod:"):
+        pid = parse_cb_int(data, 1)
+        if pid is None:
+            return await q.message.reply_text("❌ Invalid product.")
+        with db() as con:
+            p_row = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        if not p_row:
+            return await q.message.reply_text("❌ Product not found.")
+        if not p_row["auto_key"]:
+            return await execute_purchase(context, q.message, uid, pid)
+        text, kb = build_buyer_days_view(p_row)
+        return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    if data.startswith("buy_days:"):
+        pid = parse_cb_int(data, 1)
+        days = parse_cb_int(data, 2)
+        if pid is None or days is None:
+            return await q.message.reply_text("❌ Invalid selection.")
+        return await execute_purchase(context, q.message, uid, pid, chosen_days=days)
+
+    if data.startswith("buy_custom:"):
+        pid = parse_cb_int(data, 1)
+        if pid is None:
+            return await q.message.reply_text("❌ Invalid product.")
+        with db() as con:
+            p_row = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        if not p_row or not p_row["auto_key"]:
+            return await q.message.reply_text("❌ Product not found.")
+        STATES[uid] = {"step": "buy_custom_days", "pid": pid}
+        return await q.message.reply_text(
+            f"⏳ <b>ENTER NUMBER OF DAYS</b>\n\n"
+            f"📦 <b>Product:</b> {esc(p_row['name'])}\n"
+            f"💵 <b>Rate:</b> ₹{p_row['price']} / day\n\n"
+            f"<i>Send how many days you want to buy (e.g. 1, 5, 14, 30) or /cancel to abort:</i>",
+            parse_mode="HTML",
+        )
+
     if data.startswith("buy:"):
         pid = parse_cb_int(data, 1)
         if pid is None:
             return await q.message.reply_text("❌ Invalid product.")
-        async with get_user_lock(uid):
-            msg = await q.message.reply_text("🔄 <i>Processing your order...</i>", parse_mode="HTML")
-            await animate_loading(msg, "🛒 <b>Adding to cart...</b>", frames=4)
-
-            result = None
-            with db() as con:
-                con.execute("BEGIN IMMEDIATE")
-                p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
-                user = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
-                key_row = con.execute(
-                    "SELECT id,key_text FROM keys_stock WHERE product_id=? AND sold=0 ORDER BY id LIMIT 1",
-                    (pid,),
-                ).fetchone()
-                if not p:
-                    result = ("err", "❌ Product not found.")
-                elif not key_row:
-                    result = ("err", "❌ <b>OUT OF STOCK</b>")
-                elif not user or user["balance"] < p["price"]:
-                    bal = user["balance"] if user else 0
-                    result = ("err", f"❌ <b>INSUFFICIENT BALANCE</b>\n\n💰 <b>Price:</b> ₹{p['price']}\n💵 <b>Your Balance:</b> ₹{bal}")
-                else:
-                    con.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (p["price"], uid))
-                    con.execute("UPDATE keys_stock SET sold=1 WHERE id=? AND sold=0", (key_row["id"],))
-                    con.execute(
-                        "INSERT INTO orders(user_id,product_id,amount,key_text,created_at) VALUES(?,?,?,?,?)",
-                        (uid, pid, p["price"], key_row["key_text"], datetime.now().strftime("%Y-%m-%d %H:%M")),
-                    )
-                    order_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
-                    result = ("ok", dict(p), key_row["key_text"], order_id)
-            try:
-                await msg.delete()
-            except Exception:
-                pass
-            if result[0] == "err":
-                return await q.message.reply_text(result[1], parse_mode="HTML")
-            _, p, key_text, order_id = result
-            success_text = (
-                f"🟢 <b>𝑶𝑹𝑫𝑬𝑹 𝑪𝑶𝑴𝑷𝑳𝑬𝑻𝑬𝑫</b> 🟢\n"
-                f"{GLOW_DIV}\n"
-                f"📦 <b>Product:</b> {esc(p['name'])}\n"
-                f"💵 <b>Price:</b> ₹{p['price']}\n"
-                f"🆔 <b>Order ID:</b> #{order_id}\n\n"
-                f"<blockquote>🔑 <b>YOUR LICENSE KEY:</b>\n"
-                f"<code>{esc(key_text)}</code></blockquote>\n\n"
-                f"⚠️ <i>Save this key securely!</i>"
-            )
-            try:
-                await context.bot.send_message(chat_id=uid, text=success_text, parse_mode="HTML")
-            except Exception as e:
-                log.error(f"HTML key message failed: {e}")
-                await context.bot.send_message(
-                    chat_id=uid,
-                    text=f"ORDER COMPLETED\nProduct: {p['name']}\nPrice: Rs {p['price']}\nOrder ID: #{order_id}\n\nYOUR KEY:\n{key_text}",
-                )
-            await safe_dice(context.bot, uid, "🎯")
-            return
+        with db() as con:
+            p_row = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        if p_row and p_row["auto_key"]:
+            text, kb = build_buyer_days_view(p_row)
+            return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+        return await execute_purchase(context, q.message, uid, pid)
 
     if data.startswith("pay:"):
         oid = data.split(":", 1)[1]
@@ -1036,7 +1881,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         oid = data.split(":", 1)[1]
         with db() as con:
             row = con.execute(
-                "SELECT status, amount, utr, expected_paise FROM pending_payments WHERE order_id=? AND user_id=?",
+                "SELECT status, amount, utr, expected_paise, gateway FROM pending_payments WHERE order_id=? AND user_id=?",
                 (oid, uid),
             ).fetchone()
         if not row:
@@ -1049,6 +1894,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🔢 UTR: <code>{esc(row['utr'] or '—')}</code>\n💵 New Balance: ₹{bal}",
                 parse_mode="HTML",
             )
+        if row["status"] == "expired":
+            return await q.message.reply_text(
+                "⏰ <b>This payment session expired.</b>\nTap <b>⚡ ADD FUNDS</b> to generate a new QR.",
+                parse_mode="HTML",
+            )
         now = epoch_now()
         last_chk = LAST_CHECK_AT.get(uid, 0)
         if now - last_chk < MANUAL_CHECK_COOLDOWN:
@@ -1058,25 +1908,42 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
             )
         LAST_CHECK_AT[uid] = now
-        # Force an immediate check
         try:
-            credited = await asyncio.to_thread(FAMPAY.auto_scan_all_pending)
-            for order_row, utr in credited:
-                if order_row["user_id"] == uid and order_row["order_id"] == oid:
+            gw = row["gateway"] or ("famgateway" if oid.startswith("fg_") else "imap")
+            if gw == "famgateway" and FAMPAY.cfg.fampay_api_key:
+                st, utr, _ = await asyncio.to_thread(FAMPAY.verify_gateway_order, oid)
+                if st in ("credited", "already_success"):
                     STATES.pop(uid, None)
                     with db() as con:
                         bal = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()["balance"]
                     return await q.message.reply_text(
-                        f"🟢 <b>Payment Detected & Credited!</b>\n\n💰 Amount: ₹{order_row['amount']}\n"
+                        f"🟢 <b>Payment Detected & Credited!</b>\n\n💰 Amount: ₹{row['amount']}\n"
                         f"🔢 UTR: <code>{esc(utr or '—')}</code>\n💵 New Balance: ₹{bal}",
                         parse_mode="HTML",
                     )
+                if st == "expired":
+                    STATES.pop(uid, None)
+                    return await q.message.reply_text(
+                        "⏰ <b>Payment session expired (5 min timeout).</b>\nTap <b>⚡ ADD FUNDS</b> to generate a fresh QR.",
+                        parse_mode="HTML",
+                    )
+            else:
+                credited = await asyncio.to_thread(FAMPAY.auto_scan_all_pending)
+                for order_row, utr in credited:
+                    if order_row["user_id"] == uid and order_row["order_id"] == oid:
+                        STATES.pop(uid, None)
+                        with db() as con:
+                            bal = con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()["balance"]
+                        return await q.message.reply_text(
+                            f"🟢 <b>Payment Detected & Credited!</b>\n\n💰 Amount: ₹{order_row['amount']}\n"
+                            f"🔢 UTR: <code>{esc(utr or '—')}</code>\n💵 New Balance: ₹{bal}",
+                            parse_mode="HTML",
+                        )
         except Exception as e:
             log.warning(f"manual check error: {e}")
         return await q.message.reply_text(
             "⏳ <b>Still waiting for payment...</b>\n\n"
-            "Please ensure you paid <b>the exact amount</b> shown in the invoice.\n"
-            "If already paid, wait 30 seconds or use manual UTR.",
+            "If you already paid, wait 5–15 seconds and tap <b>CHECK STATUS</b> again.",
             parse_mode="HTML",
         )
 
@@ -1115,6 +1982,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 revenue = con.execute("SELECT COALESCE(SUM(amount),0) FROM orders").fetchone()[0]
                 deposits = con.execute("SELECT COALESCE(SUM(amount),0) FROM pending_payments WHERE status='success'").fetchone()[0]
                 pending = con.execute("SELECT COUNT(*) FROM pending_payments WHERE status='pending'").fetchone()[0]
+                total_refs = con.execute("SELECT COUNT(*) FROM referrals").fetchone()[0]
+                ref_paid = con.execute("SELECT COALESCE(SUM(bonus),0) FROM referrals").fetchone()[0]
             text = (
                 f"📊 <b>𝑺𝑻𝑶𝑹𝑬 𝑨𝑵𝑨𝑳𝒀𝑻𝑰𝑪𝑺</b> 📊\n"
                 f"{GLOW_DIV}\n"
@@ -1122,7 +1991,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"📦 <b>Active Products:</b> {products}\n"
                 f"🔑 <b>Available Stock:</b> {stock}\n"
                 f"🧾 <b>Total Orders:</b> {total_orders}\n"
-                f"⏳ <b>Pending Payments:</b> {pending}\n\n"
+                f"⏳ <b>Pending Payments:</b> {pending}\n"
+                f"🎁 <b>Total Referrals:</b> {total_refs} (₹{ref_paid})\n\n"
                 f"<blockquote>💰 <b>Sales Revenue:</b> ₹{revenue}\n"
                 f"💳 <b>Total Deposits:</b> ₹{deposits}</blockquote>"
             )
@@ -1139,19 +2009,50 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
             )
 
+        if data.startswith("ad:newprod_mode:"):
+            mode = data.split(":")[2]
+            st = STATES.get(uid)
+            if not st or "name" not in st or "price" not in st:
+                return await q.message.reply_text("⚠️ Session expired. Tap ➕ ADD PRODUCT again.", reply_markup=admin_keyboard())
+            is_auto = 1 if mode == "auto" else 0
+            with db() as con:
+                con.execute(
+                    "INSERT INTO products(category, name, price, auto_key, duration_days, access_mode) VALUES(?,?,?,?,7,'1')",
+                    (CATEGORY, st["name"], st["price"], is_auto),
+                )
+                new_pid = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+            STATES.pop(uid, None)
+            if not is_auto:
+                return await q.message.reply_text(
+                    f"✅ <b>Manual Product Added!</b>\n📦 {esc(st['name'])} | ₹{st['price']}",
+                    reply_markup=admin_keyboard(),
+                    parse_mode="HTML",
+                )
+            plans_text, plans_kb = render_admin_plans_view(new_pid)
+            return await q.message.reply_text(
+                f"✅ <b>Auto-Key Product Added!</b> (1 Device, ₹{st['price']}/day default)\n\n{plans_text}",
+                reply_markup=plans_kb,
+                parse_mode="HTML",
+            )
+
         if data == "ad:products":
             with db() as con:
                 rows = con.execute(
-                    "SELECT p.id, p.name, p.price, COUNT(k.id) stock FROM products p "
-                    "LEFT JOIN keys_stock k ON k.product_id=p.id AND k.sold=0 "
+                    "SELECT p.id, p.name, p.price, p.auto_key, COUNT(k.id) stock, "
+                    "(SELECT COUNT(*) FROM product_plans pp WHERE pp.product_id=p.id) plan_cnt "
+                    "FROM products p LEFT JOIN keys_stock k ON k.product_id=p.id AND k.sold=0 "
                     "WHERE p.active=1 GROUP BY p.id ORDER BY p.id DESC"
                 ).fetchall()
             if not rows:
                 return await q.message.reply_text("📭 No active products.", reply_markup=admin_keyboard())
             buttons = []
             for p in rows:
+                if p["auto_key"]:
+                    tag = f"⚡ {p['plan_cnt']} plans" if p["plan_cnt"] else f"⚡ ₹{p['price']}/day"
+                else:
+                    tag = f"₹{p['price']} • Stock: {p['stock']}"
                 buttons.append([InlineKeyboardButton(
-                    f"📦 {p['name']} | ₹{p['price']} (Stock: {p['stock']})",
+                    f"📦 {p['name']} ({tag})",
                     callback_data=f"ad:manage:{p['id']}",
                 )])
             buttons.append([InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞", callback_data="ad:back")])
@@ -1162,30 +2063,69 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = parse_cb_int(data, 2)
             if pid is None:
                 return await q.message.reply_text("❌ Invalid product.")
-            with db() as con:
-                p = con.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
-                stock = con.execute("SELECT COUNT(*) FROM keys_stock WHERE product_id=? AND sold=0", (pid,)).fetchone()[0]
-                sold_cnt = con.execute("SELECT COUNT(*) FROM keys_stock WHERE product_id=? AND sold=1", (pid,)).fetchone()[0]
-            if not p:
+            text, kb = render_admin_product_details(pid)
+            if not text:
                 return await q.message.reply_text("❌ Product not found.")
-            text = (
-                f"⚙️ <b>PRODUCT DETAILS</b>\n"
-                f"{GLOW_DIV}\n"
-                f"📦 <b>Name:</b> {esc(p['name'])}\n"
-                f"💵 <b>Price:</b> ₹{p['price']}\n"
-                f"📊 <b>Available Stock:</b> {stock}\n"
-                f"✅ <b>Sold Keys:</b> {sold_cnt}\n"
-                f"{GLOW_DIV}\n"
-                f"<i>Select an action below:</i>"
+            return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+        if data.startswith("ad:plans:"):
+            pid = parse_cb_int(data, 2)
+            if pid is None:
+                return await q.message.reply_text("❌ Invalid product.")
+            STATES.pop(uid, None)
+            text, kb = render_admin_plans_view(pid)
+            if not text:
+                return await q.message.reply_text("❌ Product not found.")
+            return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+        if data.startswith("ad:plan_add:"):
+            pid = parse_cb_int(data, 2)
+            if pid is None:
+                return await q.message.reply_text("❌ Invalid product.")
+            STATES[uid] = {"step": "plan_days", "pid": pid}
+            return await q.message.reply_text(
+                "📅 <b>ADD / UPDATE DAY PLAN</b>\n\n"
+                "Select days below <b>OR type custom number of days</b> (e.g. <code>5</code>, <code>14</code>):\n"
+                "<i>(Type /cancel to abort)</i>",
+                reply_markup=days_picker_keyboard(f"ad:plan_pickdays:{pid}", f"ad:plans:{pid}"),
+                parse_mode="HTML",
             )
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ 𝗔𝗗𝗗 𝗞𝗘𝗬𝗦", callback_data=f"ad:bulkprod:{pid}"),
-                 InlineKeyboardButton("🔑 𝗩𝗜𝗘𝗪 𝗦𝗧𝗢𝗖𝗞", callback_data=f"ad:viewkeys:{pid}")],
-                [InlineKeyboardButton("✏️ 𝗘𝗗𝗜𝗧 𝗡𝗔𝗠𝗘", callback_data=f"ad:editname:{pid}"),
-                 InlineKeyboardButton("💵 𝗘𝗗𝗜𝗧 𝗣𝗥𝗜𝗖𝗘", callback_data=f"ad:editprice:{pid}")],
-                [InlineKeyboardButton("🗑️ 𝗗𝗘𝗟𝗘𝗧𝗘 𝗣𝗥𝗢𝗗𝗨𝗖𝗧", callback_data=f"ad:delprod_confirm:{pid}")],
-                [InlineKeyboardButton("🔙 𝗕𝗔𝗖𝗞", callback_data="ad:products")]
-            ])
+
+        if data.startswith("ad:plan_pickdays:"):
+            parts = data.split(":")
+            pid = parse_cb_int(data, 2)
+            days = parse_cb_int(data, 3) if len(parts) > 3 else None
+            if pid is None or days is None or days < 1:
+                return await q.message.reply_text("❌ Invalid duration.")
+            STATES[uid] = {"step": "plan_price", "pid": pid, "days": days}
+            return await q.message.reply_text(
+                f"💵 <b>Enter the price in INR (₹) for {format_days_label(days)}:</b>\n"
+                f"<i>(Type /cancel to abort)</i>",
+                parse_mode="HTML",
+            )
+
+        if data.startswith("ad:plan_rm:"):
+            parts = data.split(":")
+            pid = parse_cb_int(data, 2)
+            plan_id = parse_cb_int(data, 3) if len(parts) > 3 else None
+            if pid is None or plan_id is None:
+                return await q.message.reply_text("❌ Invalid plan.")
+            with db() as con:
+                con.execute("DELETE FROM product_plans WHERE id=? AND product_id=?", (plan_id, pid))
+            text, kb = render_admin_plans_view(pid)
+            return await q.message.reply_text(f"✅ <b>Plan removed!</b>\n\n{text}", reply_markup=kb, parse_mode="HTML")
+
+        if data.startswith("ad:togglemode:"):
+            pid = parse_cb_int(data, 2)
+            if pid is None:
+                return await q.message.reply_text("❌ Invalid product.")
+            with db() as con:
+                p = con.execute("SELECT auto_key FROM products WHERE id=?", (pid,)).fetchone()
+                if not p:
+                    return await q.message.reply_text("❌ Product not found.")
+                new_mode = 0 if p["auto_key"] else 1
+                con.execute("UPDATE products SET auto_key=?, access_mode='1' WHERE id=?", (new_mode, pid))
+            text, kb = render_admin_product_details(pid)
             return await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
         if data.startswith("ad:viewkeys:"):
@@ -1247,6 +2187,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await q.message.reply_text("❌ Invalid product.")
             with db() as con:
                 con.execute("DELETE FROM keys_stock WHERE product_id=? AND sold=0", (pid,))
+                con.execute("DELETE FROM product_plans WHERE product_id=?", (pid,))
                 con.execute("DELETE FROM products WHERE id=?", (pid,))
             return await q.message.reply_text("✅ <b>Product permanently deleted.</b>",
                                               reply_markup=admin_keyboard(), parse_mode="HTML")
@@ -1342,6 +2283,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 u = con.execute("SELECT * FROM users WHERE user_id=?", (target_uid,)).fetchone()
                 spent = con.execute("SELECT COALESCE(SUM(amount),0) FROM orders WHERE user_id=?", (target_uid,)).fetchone()[0]
                 orders_cnt = con.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (target_uid,)).fetchone()[0]
+                ref_row = con.execute(
+                    "SELECT COUNT(*) AS cnt, COALESCE(SUM(bonus),0) AS earned FROM referrals WHERE referrer_id=?",
+                    (target_uid,),
+                ).fetchone()
             if not u:
                 return await q.message.reply_text("❌ User not found.")
             text = (
@@ -1351,6 +2296,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"💰 <b>Balance:</b> ₹{u['balance']}\n"
                 f"🧾 <b>Orders:</b> {orders_cnt}\n"
                 f"🛍️ <b>Total Spent:</b> ₹{spent}\n"
+                f"🎁 <b>Referrals:</b> {ref_row['cnt']} (₹{ref_row['earned']})\n"
                 f"{GLOW_DIV}\n"
                 f"<i>Select an action:</i>"
             )
@@ -1369,6 +2315,53 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             STATES[uid] = {"step": f"{action}_balance", "target": target_uid}
             return await q.message.reply_text(
                 f"💵 <b>Enter the amount to {action.upper()}:</b>\n<i>(Type /cancel to abort)</i>",
+                parse_mode="HTML",
+            )
+
+        if data == "ad:fsub":
+            channels = get_force_channels()
+            buttons = []
+            lines = []
+            for ch in channels:
+                lines.append(f"• <b>{esc(ch['title'])}</b> (<code>{esc(ch['chat_id'])}</code>)\n  {esc(ch['invite_link'])}")
+                buttons.append([InlineKeyboardButton(f"🗑️ Remove {ch['title']}", callback_data=f"ad:fsub_rm:{ch['id']}")])
+            buttons.append([InlineKeyboardButton("➕ 𝗔𝗗𝗗 𝗖𝗛𝗔𝗡𝗡𝗘𝗟", callback_data="ad:fsub_add")])
+            buttons.append([InlineKeyboardButton("🔙 BACK", callback_data="ad:back")])
+            body = "\n".join(lines) if lines else "<i>No force-join channels added yet.</i>"
+            return await q.message.reply_text(
+                f"🔗 <b>FORCE JOIN CHANNELS</b>\n{GLOW_DIV}\n{body}\n\n"
+                f"<i>Users must join all channels above before using the bot.</i>",
+                reply_markup=InlineKeyboardMarkup(buttons),
+                parse_mode="HTML",
+            )
+
+        if data == "ad:fsub_add":
+            STATES[uid] = {"step": "fsub_add_channel"}
+            return await q.message.reply_text(
+                "🔗 <b>ADD FORCE JOIN CHANNEL</b>\n"
+                f"{GLOW_DIV}\n"
+                "Send your channel in one of these formats:\n\n"
+                "1️⃣ <b>Public Channel:</b>\n"
+                "<code>@yourchannel</code> or <code>https://t.me/yourchannel</code>\n\n"
+                "2️⃣ <b>Private Channel (with invite link):</b>\n"
+                "<code>-1001234567890 | https://t.me/+InviteCode</code>\n\n"
+                "⚠️ <i>Make sure this bot is added as an Admin in that channel so it can check memberships.</i>\n"
+                "<i>(Type /cancel to abort)</i>",
+                parse_mode="HTML",
+            )
+
+        if data.startswith("ad:fsub_rm:"):
+            cid = parse_cb_int(data, 2)
+            if cid is None:
+                return await q.message.reply_text("❌ Invalid channel.")
+            with db() as con:
+                con.execute("DELETE FROM force_channels WHERE id=?", (cid,))
+            return await q.message.reply_text(
+                "✅ <b>Channel removed from Force Join.</b>",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔗 MANAGE CHANNELS", callback_data="ad:fsub")],
+                    [InlineKeyboardButton("🔙 ADMIN PANEL", callback_data="ad:back")],
+                ]),
                 parse_mode="HTML",
             )
 
@@ -1421,9 +2414,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
 ADMIN_INPUT_STEPS = {
-    "product_name", "product_price", "bulk_keys", "add_admin",
-    "edit_product_name", "edit_product_price", "broadcast_msg",
-    "find_user", "add_balance", "deduct_balance", "manual_approve_order",
+    "product_name", "product_price", "plan_days", "plan_price",
+    "bulk_keys", "add_admin", "edit_product_name", "edit_product_price",
+    "broadcast_msg", "find_user", "add_balance", "deduct_balance",
+    "manual_approve_order", "fsub_add_channel",
 }
 
 DEPOSIT_ERROR_MESSAGES = {
@@ -1506,22 +2500,32 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_ascii_int(text_input, 1):
             return await update.message.reply_text("❌ Enter a valid whole number amount (e.g., 100).")
         amount = int(text_input)
-        oid, err, uri = FAMPAY.create_order(uid, amount)
+        cust_name = update.effective_user.first_name or "Customer"
+        oid, err, uri = await asyncio.to_thread(FAMPAY.create_order, uid, amount, cust_name)
         if not oid:
             STATES.pop(uid, None)
-            friendly_err = DEPOSIT_ERROR_MESSAGES.get(err, err)
+            if err.startswith("api_error:"):
+                friendly_err = err.split(":", 1)[1]
+            else:
+                friendly_err = DEPOSIT_ERROR_MESSAGES.get(err, err)
             return await update.message.reply_text(f"❌ <b>Error:</b> {esc(friendly_err)}", parse_mode="HTML")
 
         with db() as con:
-            row = con.execute("SELECT expected_paise FROM pending_payments WHERE order_id=?", (oid,)).fetchone()
+            row = con.execute(
+                "SELECT expected_paise, upi_id, checkout_url, gateway FROM pending_payments WHERE order_id=?",
+                (oid,),
+            ).fetchone()
         pay_paise = int(row["expected_paise"])
         pay_str = f"{pay_paise // 100}.{pay_paise % 100:02d}"
+        upi_shown = row["upi_id"] or FAMPAY_UPI_ID
+        checkout_url = row["checkout_url"] or ""
+        is_fg = (row["gateway"] == "famgateway")
 
         msg = await update.message.reply_text("🔄 <i>Generating secure QR...</i>", parse_mode="HTML")
-        await animate_loading(msg, "⚙️ <b>Connecting to Bank Server...</b>", frames=4)
+        await animate_loading(msg, "⚙️ <b>Connecting to Payment Gateway...</b>", frames=3)
 
         qr_buf = io.BytesIO()
-        if qrcode:
+        if qrcode and uri:
             img = qrcode.make(uri); img.save(qr_buf, format="PNG")
             qr_buf.seek(0); qr_buf.name = "qr.png"
 
@@ -1531,25 +2535,32 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+        extra_note = (
+            f"⏰ <i>Valid for 5 minutes. Auto-detects in ~5 sec!</i>"
+            if is_fg
+            else f"⚠️ <b>IMPORTANT:</b> Pay <b>₹{pay_str}</b> (not ₹{amount}).\nThe extra paise are your unique ID."
+        )
         caption = (
             f"🧾 <b>𝑷𝑨𝒀𝑴𝑬𝑵𝑻 𝑰𝑵𝑽𝑶𝑰𝑪𝑬</b> 🧾\n"
             f"{GLOW_DIV}\n"
             f"💰 <b>Amount (ENTER EXACTLY):</b> <u>₹{pay_str}</u>\n"
             f"🆔 <b>Order ID:</b> <code>{esc(oid)}</code>\n\n"
-            f"<blockquote>🏦 <b>UPI ID:</b> <code>{esc(FAMPAY_UPI_ID)}</code></blockquote>\n\n"
+            f"<blockquote>🏦 <b>UPI ID:</b> <code>{esc(upi_shown)}</code></blockquote>\n\n"
             f"🟡 <b>Status:</b> Waiting for payment...\n"
             f"{GLOW_DIV}\n"
-            f"⚠️ <b>IMPORTANT:</b> Pay <b>₹{pay_str}</b> (not ₹{amount}).\n"
-            f"The extra paise are your unique ID.\n\n"
-            f"1️⃣ Scan QR (or UPI ID)\n"
-            f"2️⃣ Pay exactly ₹{pay_str}\n"
-            f"3️⃣ Wait ~15 sec — wallet auto-credits\n\n"
+            f"{extra_note}\n\n"
+            f"1️⃣ Scan QR or tap Pay via UPI\n"
+            f"2️⃣ Pay exact amount ₹{pay_str}\n"
+            f"3️⃣ Wallet auto-credits or tap <b>CHECK STATUS</b>\n\n"
             f"🔒 <i>No UTR needed! Auto-Verified.</i>"
         )
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 𝗖𝗛𝗘𝗖𝗞 𝗦𝗧𝗔𝗧𝗨𝗦", callback_data=f"chk:{oid}")],
-            [InlineKeyboardButton("✍️ 𝗜 𝗣𝗔𝗜𝗗 — 𝗠𝗔𝗡𝗨𝗔𝗟 𝗨𝗧𝗥", callback_data=f"pay:{oid}")],
-        ])
+        kb_rows = []
+        if checkout_url:
+            kb_rows.append([InlineKeyboardButton("💳 𝗣𝗔𝗬 𝗩𝗜𝗔 𝗨𝗣𝗜 / 𝗪𝗘𝗕", url=checkout_url)])
+        kb_rows.append([InlineKeyboardButton("🔄 𝗖𝗛𝗘𝗖𝗞 𝗦𝗧𝗔𝗧𝗨𝗦", callback_data=f"chk:{oid}")])
+        if not is_fg:
+            kb_rows.append([InlineKeyboardButton("✍️ 𝗜 𝗣𝗔𝗜𝗗 — 𝗠𝗔𝗡𝗨𝗔𝗟 𝗨𝗧𝗥", callback_data=f"pay:{oid}")])
+        kb = InlineKeyboardMarkup(kb_rows)
 
         if qr_buf.getvalue():
             await update.message.reply_photo(qr_buf, caption=caption, parse_mode="HTML", reply_markup=kb)
@@ -1615,21 +2626,75 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
+    if step == "buy_custom_days":
+        if not is_ascii_int(text_input, 1) or int(text_input) > 3650:
+            return await update.message.reply_text("❌ Enter valid days between 1 and 3650 (or /cancel).")
+        days = int(text_input)
+        pid = state["pid"]
+        STATES.pop(uid, None)
+        return await execute_purchase(context, update.message, uid, pid, chosen_days=days)
+
     if step == "product_name":
         name = text_input
         if not name or len(name) > 80:
             return await update.message.reply_text("❌ Name must be 1–80 chars.")
         state["name"] = name
         state["step"] = "product_price"
-        return await update.message.reply_text("💵 <b>Send price in INR:</b>", parse_mode="HTML")
+        return await update.message.reply_text(
+            "💵 <b>Send base / per-day price in INR (₹):</b>\n<i>(e.g. 20)</i>",
+            parse_mode="HTML",
+        )
 
     if step == "product_price":
         if not is_ascii_int(text_input, 1):
             return await update.message.reply_text("❌ Enter a valid price (minimum ₹1).")
-        with db() as con:
-            con.execute("INSERT INTO products(category,name,price) VALUES(?,?,?)", (CATEGORY, state["name"], int(text_input)))
+        state["price"] = int(text_input)
+        state["step"] = "product_key_mode"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⚡ Auto Panel Key (1 Device)", callback_data="ad:newprod_mode:auto")],
+            [InlineKeyboardButton("🔑 Manual Stock Keys", callback_data="ad:newprod_mode:manual")],
+            [InlineKeyboardButton("🔙 CANCEL", callback_data="ad:back")],
+        ])
+        return await update.message.reply_text(
+            f"🔧 <b>SELECT KEY DELIVERY MODE</b>\n\n"
+            f"📦 <b>Product:</b> {esc(state['name'])}\n"
+            f"💵 <b>Base Price:</b> ₹{state['price']}",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+
+    if step == "plan_days":
+        if not is_ascii_int(text_input, 1) or int(text_input) > 3650:
+            return await update.message.reply_text("❌ Enter valid days (1–3650) or tap a preset button above.")
+        days = int(text_input)
+        pid = state["pid"]
+        STATES[uid] = {"step": "plan_price", "pid": pid, "days": days}
+        return await update.message.reply_text(
+            f"💵 <b>Enter the price in INR (₹) for {format_days_label(days)}:</b>\n"
+            f"<i>(Type /cancel to abort)</i>",
+            parse_mode="HTML",
+        )
+
+    if step == "plan_price":
+        if not is_ascii_int(text_input, 1):
+            return await update.message.reply_text("❌ Enter a valid price (minimum ₹1).")
+        plan_price = int(text_input)
+        pid = state["pid"]
+        days = int(state["days"])
         STATES.pop(uid, None)
-        return await update.message.reply_text("✅ <b>Product added!</b>", reply_markup=admin_keyboard(), parse_mode="HTML")
+        with db() as con:
+            con.execute("UPDATE products SET auto_key=1, access_mode='1' WHERE id=?", (pid,))
+            con.execute(
+                "INSERT INTO product_plans(product_id, days, price) VALUES(?,?,?) "
+                "ON CONFLICT(product_id, days) DO UPDATE SET price=excluded.price",
+                (pid, days, plan_price),
+            )
+        text, kb = render_admin_plans_view(pid)
+        return await update.message.reply_text(
+            f"✅ <b>Plan Saved:</b> {format_days_label(days)} = ₹{plan_price}\n\n{text}",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
 
     if step == "bulk_keys":
         lines = [x.strip() for x in text_input.splitlines() if x.strip()]
@@ -1789,6 +2854,79 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
+    if step == "fsub_add_channel":
+        raw = text_input.strip()
+        chat_id_str = ""
+        invite_link = ""
+        title = ""
+
+        # Format: -1001234567890 | https://t.me/+... (or space separated)
+        parts = [p.strip() for p in re.split(r"[|\s]+", raw, maxsplit=1) if p.strip()]
+        if len(parts) == 2 and re.fullmatch(r"(?:-100\d+|@\w{3,})", parts[0]) and parts[1].startswith("http"):
+            chat_id_str = parts[0]
+            invite_link = parts[1]
+        elif re.fullmatch(r"@([A-Za-z0-9_]{3,})", raw):
+            chat_id_str = raw
+            invite_link = f"https://t.me/{raw[1:]}"
+        elif re.fullmatch(r"https?://(?:t\.me|telegram\.me)/([A-Za-z0-9_]{3,})/?", raw, re.I):
+            uname = raw.rstrip("/").rsplit("/", 1)[-1]
+            chat_id_str = f"@{uname}"
+            invite_link = f"https://t.me/{uname}"
+        elif "t.me/+" in raw or "joinchat/" in raw:
+            return await update.message.reply_text(
+                "⚠️ <b>Private invite link detected!</b>\n\n"
+                "Telegram requires the channel ID too for private links.\n"
+                "Send it like:\n<code>-1001234567890 | https://t.me/+YourCode</code>",
+                parse_mode="HTML",
+            )
+        else:
+            return await update.message.reply_text(
+                "❌ <b>Invalid format.</b>\n\n"
+                "Send <code>@channel</code>, <code>https://t.me/channel</code>, or "
+                "<code>-1001234567890 | https://t.me/+InviteCode</code>.",
+                parse_mode="HTML",
+            )
+
+        warn_note = ""
+        try:
+            chat_obj = await context.bot.get_chat(_parse_chat_ref(chat_id_str))
+            chat_id_str = str(chat_obj.id)
+            title = (getattr(chat_obj, "title", None) or getattr(chat_obj, "username", None) or "Channel").strip()[:64]
+            if not invite_link:
+                invite_link = getattr(chat_obj, "invite_link", None) or (
+                    f"https://t.me/{chat_obj.username}" if getattr(chat_obj, "username", None) else ""
+                )
+            try:
+                me_member = await context.bot.get_chat_member(chat_id=chat_obj.id, user_id=context.bot.id)
+                if getattr(me_member, "status", "") not in ("administrator", "creator"):
+                    warn_note = "\n\n⚠️ <i>Bot is not Admin in this channel yet — make it Admin so it can verify joins!</i>"
+            except Exception:
+                warn_note = "\n\n⚠️ <i>Could not verify bot Admin status — make sure this bot is Admin in the channel!</i>"
+        except Exception as e:
+            title = parts[0] if len(parts) == 2 else chat_id_str.lstrip("@")
+            warn_note = f"\n\n⚠️ <i>Could not fetch channel info ({esc(e)}). Make sure this bot is added as Admin there!</i>"
+
+        with db() as con:
+            con.execute(
+                "INSERT INTO force_channels(chat_id, title, invite_link) VALUES(?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, invite_link=excluded.invite_link",
+                (chat_id_str, title or "Channel", invite_link),
+            )
+            con.execute("UPDATE users SET fsub_passed=0")
+        STATES.pop(uid, None)
+        return await update.message.reply_text(
+            f"✅ <b>Force Join Channel Added!</b>\n\n"
+            f"📢 <b>Name:</b> {esc(title)}\n"
+            f"🆔 <b>ID:</b> <code>{esc(chat_id_str)}</code>\n"
+            f"🔗 <b>Link:</b> {esc(invite_link)}{warn_note}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ ADD ANOTHER", callback_data="ad:fsub_add")],
+                [InlineKeyboardButton("🔗 MANAGE CHANNELS", callback_data="ad:fsub")],
+                [InlineKeyboardButton("🔙 ADMIN PANEL", callback_data="ad:back")],
+            ]),
+            parse_mode="HTML",
+        )
+
 # ═══════════════════════════════════════════════════════════════
 # BACKGROUND WORKER
 # ═══════════════════════════════════════════════════════════════
@@ -1857,12 +2995,16 @@ def main():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .connect_timeout(20.0)
+        .read_timeout(20.0)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("refer", refer_command))
+    app.add_handler(CommandHandler("leaderboard", leaderboard_command))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CommandHandler("lock", lock_admin_command))
     app.add_handler(CommandHandler("cancel", cancel))
@@ -1870,7 +3012,11 @@ def main():
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, message_router))
     app.add_error_handler(error_handler)
     log.info("▶️ Starting polling...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=False,
+        bootstrap_retries=-1,
+    )
 
 if __name__ == "__main__":
     main()
