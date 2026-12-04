@@ -23,8 +23,8 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 # CONFIG
 # ═══════════════════════════════════════════════════════════════
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9264495999:AAFlhm_zt4Q8nAZsJBpBiTuvJSQfsP5QX98")
-ADMIN_IDS = [8195904069, 7068667925]
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9018930501:AAGpd6GUpJ23Lkb0_iHI7Of1PVcJv2pCb1M")
+ADMIN_IDS = [8195904069]
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "rehaan2026").strip()
 ADMIN_SESSION_TTL = int(os.getenv("ADMIN_SESSION_TTL", "1800"))  # 30 minutes
 ADMIN_MAX_ATTEMPTS = 5
