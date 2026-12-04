@@ -1,0 +1,9 @@
+.git
+__pycache__/
+*.py[cod]
+.env
+*.db
+*.db-wal
+*.db-shm
+run.bat
+push-to-git.bat
